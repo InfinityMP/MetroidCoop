@@ -14,6 +14,14 @@
 #include <string.h>
 #include <math.h>
 #include "coop_impl.h"   /* cpu.h, swr_plugin.h */
+#include "beholder.h"    /* online rooms (InfinityMP/beholder, client library linked in statically) */
+#ifndef _WIN32
+/* the client library's Rust runtime refers to these process-spawning calls of glibc 2.39 (it never starts a
+   process here): defined in the module, the .so needs no glibc newer than the game's own (2.38) */
+__attribute__((visibility("hidden"))) int pidfd_spawnp(int* fd, const char* file, const void* fa, const void* at, char* const argv[], char* const envp[])
+{ (void)fd; (void)file; (void)fa; (void)at; (void)argv; (void)envp; return ENOSYS; }
+__attribute__((visibility("hidden"))) int pidfd_getpid(int fd) { (void)fd; errno = ENOSYS; return -1; }
+#endif
 
 static const SwrPluginApi* A;   /* the game's plugin API (coop_impl_get) */
 
@@ -280,8 +288,12 @@ static void ini_import_old(void) {
 }
 
 static int g_port = 27100; static char g_join_text[64];   /* host: the server port; joiner: the server as address:port */
+static int g_online;                 /* host: "Announce game online": list the open server on Beholder (off: LAN only) */
+static char g_bh_url[128];           /* the Beholder server (setting beholder_url; empty: the library's default) */
 static void read_ini(void) {
     ini_import_old();
+    g_online = ini_int("online", 0) != 0;
+    snprintf(g_bh_url, sizeof g_bh_url, "%s", A->setting_get("beholder_url", ""));
     snprintf(g_name, sizeof g_name, "%s", A->setting_get("name", "Player"));
     g_port = ini_int("port", 27100);
     snprintf(g_join_text, sizeof g_join_text, "%s", A->setting_get("join", ""));
@@ -306,7 +318,7 @@ enum { NET_OFF, NET_HOST, NET_JOIN };
 static int g_net;                    /* NET_* */
 static int g_peer_ok;                /* someone else is in the session (host: a joiner; joiner: welcomed by the host) */
 static int g_my_id;                  /* my player id: the host 0, joiners 1..3 (given by the host) */
-typedef struct { int used; struct sockaddr_in addr; DWORD seen; char name[17]; u8 slot; } Member;
+typedef struct { int used; struct sockaddr_in addr; DWORD seen; char name[17]; u8 slot; char key[48]; } Member;   /* key: an online joiner's install key (Beholder), else "" */
 static Member g_mem[MAXPL];          /* by player id. Host: who is in (addresses); joiner: the host's roster (no addresses) */
 static struct sockaddr_in g_peer;    /* joiner: the host */
 static DWORD g_peer_seen, g_hello_tick, g_roster_tick;
@@ -319,7 +331,7 @@ typedef struct { u32 magic; u8 n; struct { u8 id, slot; char name[17]; } e[MAXPL
 #define ROSTER_MAGIC 0x4C434D44u /* "DMCL" */
 #define WIRE_TAG 0xC7
 enum { CTL_HELLO = 1, CTL_WELCOME, CTL_FULL, CTL_KICKED, CTL_BANNED, CTL_BYE };
-typedef struct { u32 ip; char name[17]; } Blocked;
+typedef struct { u32 ip; char name[17]; char key[48]; } Blocked;   /* key: set for a player who came through an online listing */
 static Blocked g_kicked[16], g_banned[32]; static int g_nkicked, g_nbanned;
 static u32 g_col_last[MAXPL];       /* colour packets: the last seq from each player */
 static int g_rx_from = -1;           /* the player the packet being handled comes from */
@@ -343,17 +355,34 @@ static void ctl_send(u8 kind, const struct sockaddr_in* to, const char* text, in
 }
 static const char* ip_str(u32 ip) { static char b[4][20]; static int k; struct in_addr a; a.s_addr = ip; k = (k + 1) & 3; snprintf(b[k], sizeof b[k], "%s", inet_ntoa(a)); return b[k]; }
 static int blocked_find(const Blocked* l, int n, u32 ip) { for (int i = 0; i < n; i++) if (l[i].ip == ip) return i; return -1; }
+/* is this player kicked / banned? Online joiners (with an install key) by their key, so a ban doesn't hit everyone behind
+   the same address (mobile networks, a household); an entry without a key, and direct joiners, by address */
+static int blocked_hit(const Blocked* l, int n, u32 ip, const char* key) {
+    for (int i = 0; i < n; i++) {
+        if (key && key[0]) { if (l[i].key[0] ? !strcmp(l[i].key, key) : l[i].ip == ip) return i; }
+        else if (l[i].ip == ip) return i;
+    }
+    return -1;
+}
+/* Beholder (online rooms): defined with the rest of it after the LAN discovery */
+static int g_bh_init, g_bh_joining;
+static const char* bh_incoming_key(const struct sockaddr_in* from);
+static void bh_host_begin(void);
+static void bh_session_end(void);
 static void bans_save(void) {
-    char v[32 * 40] = ""; size_t o = 0;
-    for (int i = 0; i < g_nbanned && o < sizeof v - 40; i++) o += snprintf(v + o, sizeof v - o, "%s%s|%s", i ? "," : "", ip_str(g_banned[i].ip), g_banned[i].name);
+    char v[32 * 96] = ""; size_t o = 0;   /* ip|name or ip|name|key */
+    for (int i = 0; i < g_nbanned && o < sizeof v - 96; i++)
+        o += snprintf(v + o, sizeof v - o, "%s%s|%s%s%s", i ? "," : "", ip_str(g_banned[i].ip), g_banned[i].name, g_banned[i].key[0] ? "|" : "", g_banned[i].key);
     A->setting_set("bans", v);
 }
 static void bans_load(void) {
-    char v[32 * 40]; snprintf(v, sizeof v, "%s", A->setting_get("bans", "")); g_nbanned = 0;
+    char v[32 * 96]; snprintf(v, sizeof v, "%s", A->setting_get("bans", "")); g_nbanned = 0;
     for (char* e = strtok(v, ","); e && g_nbanned < 32; e = strtok(0, ",")) {
         char* bar = strchr(e, '|'); if (bar) *bar = 0;
+        char* bar2 = bar ? strchr(bar + 1, '|') : 0; if (bar2) *bar2 = 0;
         struct in_addr a; if (inet_pton(AF_INET, e, &a) != 1) continue;
-        g_banned[g_nbanned].ip = a.s_addr; snprintf(g_banned[g_nbanned].name, 17, "%s", bar ? bar + 1 : "?"); g_nbanned++;
+        Blocked* b = &g_banned[g_nbanned]; memset(b, 0, sizeof *b);
+        b->ip = a.s_addr; snprintf(b->name, 17, "%s", bar ? bar + 1 : "?"); if (bar2) snprintf(b->key, sizeof b->key, "%s", bar2 + 1); g_nbanned++;
     }
 }
 static int sock_open(int port) {   /* port 0: any free one */
@@ -384,6 +413,7 @@ static void net_stop(int bye) {
     for (int i = 0; i < MAXPL; i++) if (g_mem[i].used && i != g_my_id) peer_gone(i);
     memset(g_mem, 0, sizeof g_mem);
     g_sock = INVALID_SOCKET; g_net = NET_OFF; g_peer_ok = 0; g_my_id = 0;
+    bh_session_end();
     if (g_nkicked) { g_nkicked = 0; logf_("session: kicks cleared (server closed)"); }
 }
 static void me_member(void) { Member* m = &g_mem[g_my_id]; m->used = 1; snprintf(m->name, sizeof m->name, "%s", g_name); m->slot = (u8)g_slot; m->seen = GetTickCount(); }
@@ -392,6 +422,7 @@ static int net_host(int port) {
     if (!sock_open(port)) { ov_note("Could not open the server on UDP %d (port in use?)", port); return 0; }
     g_net = NET_HOST; g_my_id = 0; g_peer_ok = 0; me_member();
     logf_("session: server open on UDP %d as %s", port, g_name);
+    bh_host_begin();
     return 1;
 }
 static int net_join(const char* text, int local_port) {
@@ -534,13 +565,15 @@ static void ctl_rx(const CtlPkt* k, const struct sockaddr_in* from) {
     if (g_net == NET_HOST) {
         int id = -1; for (int i = 1; i < MAXPL; i++) if (g_mem[i].used && same_addr(&g_mem[i].addr, from)) id = i;
         if (k->kind == CTL_HELLO) {
-            if (blocked_find(g_banned, g_nbanned, from->sin_addr.s_addr) >= 0) { ctl_send(CTL_BANNED, from, 0, 2); return; }
-            if (blocked_find(g_kicked, g_nkicked, from->sin_addr.s_addr) >= 0) { ctl_send(CTL_KICKED, from, 0, 2); return; }
+            const char* key = id >= 0 ? g_mem[id].key : bh_incoming_key(from);   /* "" for a direct (address:port) joiner */
+            if (blocked_hit(g_banned, g_nbanned, from->sin_addr.s_addr, key) >= 0) { ctl_send(CTL_BANNED, from, 0, 2); return; }
+            if (blocked_hit(g_kicked, g_nkicked, from->sin_addr.s_addr, key) >= 0) { ctl_send(CTL_KICKED, from, 0, 2); return; }
             if (id < 0) {
                 for (int i = 1; i < MAXPL && id < 0; i++) if (!g_mem[i].used) id = i;
                 if (id < 0) { ctl_send(CTL_FULL, from, 0, 2); return; }
                 Member* m = &g_mem[id]; memset(m, 0, sizeof *m); m->used = 1; m->addr = *from; snprintf(m->name, sizeof m->name, "%s", nm);
-                logf_("session: %s joined from %s:%u as player %d", nm, ip_str(from->sin_addr.s_addr), ntohs(from->sin_port), id);
+                snprintf(m->key, sizeof m->key, "%s", key);
+                logf_("session: %s joined from %s:%u as player %d%s", nm, ip_str(from->sin_addr.s_addr), ntohs(from->sin_port), id, key[0] ? " (online listing)" : "");
                 g_peer_ok = 1; g_roster_tick = 0;
             }
             g_mem[id].seen = GetTickCount();
@@ -582,7 +615,7 @@ static int wire_rx(const char* buf, int n, const struct sockaddr_in* from) {
    is gone */
 static void net_tick(void) {
     DWORD now = GetTickCount();
-    if (g_net == NET_JOIN && g_sock != INVALID_SOCKET && (!g_peer_ok || now - g_hello_tick > 2000) && now - g_hello_tick > 1000) {
+    if (g_net == NET_JOIN && !g_bh_joining && g_sock != INVALID_SOCKET && (!g_peer_ok || now - g_hello_tick > 2000) && now - g_hello_tick > 1000) {   /* online join: not before the path is found */
         g_hello_tick = now; ctl_send(CTL_HELLO, &g_peer, 0, 1);
     }
     if (g_net == NET_JOIN && g_peer_ok && now - g_peer_seen > 15000) {
@@ -597,10 +630,10 @@ static void net_tick(void) {
 }
 static void kick_or_ban(int id, int ban) {
     if (g_net != NET_HOST || id < 1 || id >= MAXPL || !g_mem[id].used) return;
-    Blocked b; b.ip = g_mem[id].addr.sin_addr.s_addr; snprintf(b.name, sizeof b.name, "%s", g_mem[id].name);
+    Blocked b; memset(&b, 0, sizeof b); b.ip = g_mem[id].addr.sin_addr.s_addr; snprintf(b.name, sizeof b.name, "%s", g_mem[id].name); snprintf(b.key, sizeof b.key, "%s", g_mem[id].key);
     ctl_send(ban ? CTL_BANNED : CTL_KICKED, &g_mem[id].addr, 0, 3);
-    if (ban) { if (blocked_find(g_banned, g_nbanned, b.ip) < 0 && g_nbanned < 32) g_banned[g_nbanned++] = b; bans_save(); }
-    else if (blocked_find(g_kicked, g_nkicked, b.ip) < 0 && g_nkicked < 16) g_kicked[g_nkicked++] = b;
+    if (ban) { if (blocked_hit(g_banned, g_nbanned, b.ip, b.key) < 0 && g_nbanned < 32) g_banned[g_nbanned++] = b; bans_save(); }
+    else if (blocked_hit(g_kicked, g_nkicked, b.ip, b.key) < 0 && g_nkicked < 16) g_kicked[g_nkicked++] = b;
     ov_note("%s %s", b.name, ban ? "banned" : "kicked");
     member_drop(id, ban ? "banned" : "kicked");
 }
@@ -643,6 +676,7 @@ static void session_load(void) {
             } else break;
         }
         logf_("session: kept after the module reload (%s, UDP %d, player %d)", net == NET_HOST ? "server" : "joined", port, id);
+        if (net == NET_HOST) bh_host_begin();   /* listed again, same room id (the install key) */
     }
     fclose(f);
 }
@@ -791,14 +825,15 @@ static void focus_pick(void) {
    a host answers with its name, players and whether it is in a game. Hosts answer only private addresses (LAN). ---- */
 #pragma pack(push, 1)
 typedef struct { u32 magic, nonce; u16 proto, pad; } LanAsk;
-typedef struct { u32 magic, nonce, server; u16 port, proto; u8 players, maxp, ingame, pad; char name[17]; } LanAns;
+typedef struct { u32 magic, nonce, server; u16 port, proto; u8 players, maxp, ingame, pad; char name[17]; char room[48]; } LanAns;   /* room: its online room id, "" when not announced */
 #pragma pack(pop)
 #define LANASK_MAGIC 0x44434D44u /* "DMCD" */
 #define LANANS_MAGIC 0x48434D44u /* "DMCH" */
 #define LAN_PORT 27100
-#define LAN_PROTO 1
+#define LAN_PROTO 2   /* 2: LanAns.room */
 #define MAXLAN 8
-typedef struct { u32 ip, server; u16 port; u8 players, maxp, ingame, net; char name[17]; DWORD seen; } LanServer;
+typedef struct { u32 ip, server; u16 port; u8 players, maxp, ingame, net; char name[17]; DWORD seen; char room[48]; } LanServer;
+static char g_bh_room[48];   /* host: the online room id Beholder gave this server ("" while not announced) */
 static SRWLOCK g_ui = SRWLOCK_INIT;       /* what the render thread (tab, HUD) and the game thread share */
 static int g_my_ingame;                   /* game thread: this game is in play (the host tells the LAN) */
 static u32 g_server_id;                   /* this game's server, so one host reached on two networks shows once */
@@ -816,7 +851,7 @@ static void lan_answer(const LanAsk* q, const struct sockaddr_in* from) {   /* h
     if (!g_server_id) g_server_id = (GetTickCount() ^ (GetCurrentProcessId() * 2654435761u)) | 1;
     LanAns a; memset(&a, 0, sizeof a); a.magic = LANANS_MAGIC; a.nonce = q->nonce; a.server = g_server_id;
     a.port = (u16)g_port; a.proto = LAN_PROTO; a.players = (u8)(others() + 1); a.maxp = MAXPL; a.ingame = (u8)g_my_ingame;
-    snprintf(a.name, sizeof a.name, "%s", g_name);
+    snprintf(a.name, sizeof a.name, "%s", g_name); snprintf(a.room, sizeof a.room, "%s", g_bh_room);
     raw_send(&a, sizeof a, from);
 }
 /* this machine's networks, one address each by /24: the one with the default route first, no loopback or link-local */
@@ -883,7 +918,7 @@ static void lan_frame(void) {   /* game thread, every frame */
         LanServer* e = &srv[k];
         if (net <= e->net) { e->ip = from.sin_addr.s_addr; e->net = net; }   /* reached on several networks: the main one */
         e->server = a->server; e->port = a->port; e->players = a->players; e->maxp = a->maxp; e->ingame = a->ingame;
-        snprintf(e->name, sizeof e->name, "%.16s", a->name); e->seen = now; changed = 1;
+        snprintf(e->name, sizeof e->name, "%.16s", a->name); a->room[sizeof a->room - 1] = 0; snprintf(e->room, sizeof e->room, "%s", a->room); e->seen = now; changed = 1;
       } }
     for (int i = 0; i < ns; i++) if (now - srv[i].seen > 10000) { logf_("lan: %s's server is gone", srv[i].name); srv[i--] = srv[--ns]; changed = 1; }
     static int published = -1;
@@ -895,6 +930,222 @@ static void lan_frame(void) {   /* game thread, every frame */
     }
 }
 
+/* ---- online rooms (Beholder, InfinityMP/beholder): a host's open server is listed online, the JOIN page lists the
+   servers, and JOIN finds a path to the host without a port forward (both sides send probes from their game socket).
+   The client library (beholder.h) never touches the socket: what it receives goes through bh_on_packet first (net_poll),
+   and what it wants sent comes from bh_next_send (bh_frame, every frame). Nothing is contacted before the player opens
+   a server (with "List online" on) or looks at the JOIN page. Setting beholder_url points at another server. ---- */
+#define BH_GAME "metroidcoop"
+static char g_mod_ver[32] = "0";             /* mod.json "version": a joiner's must match the host's */
+static int g_bh_host;                         /* listed (or being listed) */
+static int g_bh_players = -1, g_bh_ingame = -1;   /* what the listing says now */
+typedef struct { struct sockaddr_in addr; char key[48]; DWORD t; } BhIncoming;
+static BhIncoming g_bh_inc[8]; static int g_bh_ninc;   /* host: joiners Beholder announced (their key) */
+#define MAXROOMS 16
+typedef struct { char id[48], name[48], ver[32], nat[16]; u8 players, cap, ingame; } OnlineRoom;
+/* under g_ui: the list the JOIN page draws, and the listing state the HOST page shows */
+static OnlineRoom g_rooms_ui[MAXROOMS]; static int g_nrooms_ui, g_rooms_have; static char g_rooms_err[96];
+static char g_bh_state_ui[128];
+static volatile DWORD g_rooms_view;          /* render thread: when the online list was last on screen */
+
+static void mod_version_load(void) {   /* mod.json "version" */
+    char p[MAX_PATH]; snprintf(p, sizeof p, "%smod.json", A->mod_dir);
+    FILE* f = fopen(p, "rb"); if (!f) return;
+    char b[8192]; size_t n = fread(b, 1, sizeof b - 1, f); fclose(f); b[n] = 0;
+    char* v = strstr(b, "\"version\""); if (!v) return;
+    v = strchr(v + 9, '"'); if (!v) return; v++;
+    char* e = strchr(v, '"'); if (!e || e - v >= (int)sizeof g_mod_ver) return;
+    memcpy(g_mod_ver, v, e - v); g_mod_ver[e - v] = 0;
+}
+static void bh_state(const char* fmt, ...) {
+    char b[128]; va_list ap; va_start(ap, fmt); vsnprintf(b, sizeof b, fmt, ap); va_end(ap);
+    AcquireSRWLockExclusive(&g_ui); snprintf(g_bh_state_ui, sizeof g_bh_state_ui, "%s", b); ReleaseSRWLockExclusive(&g_ui);
+}
+static void bh_ensure(void) {
+    if (g_bh_init) return;
+    char dir[MAX_PATH]; snprintf(dir, sizeof dir, "%s", A->mod_dir);
+    size_t n = strlen(dir); while (n > 1 && (dir[n - 1] == '/' || dir[n - 1] == '\\')) dir[--n] = 0;
+    bh_init(dir, g_bh_url[0] ? g_bh_url : NULL); g_bh_init = 1;
+    char key[64] = ""; bh_key_id(key, sizeof key);
+    logf_("beholder: client %s, server %s, this install %s", bh_version(), g_bh_url[0] ? g_bh_url : "(default)", key);
+}
+static void bh_meta(char* out, size_t cap) { snprintf(out, cap, "{\"gameVersion\":\"2.1.0\",\"ingame\":%s}", g_at_menu ? "false" : "true"); }
+static void bh_host_begin(void) {   /* the server just opened (or came back after a module reload) */
+    if (!g_online || g_net != NET_HOST || g_sock == INVALID_SOCKET) return;
+    bh_ensure();
+    char meta[96]; bh_meta(meta, sizeof meta);
+    g_bh_players = others() + 1; g_bh_ingame = !g_at_menu;
+    bh_host_start(BH_GAME, g_name, g_mod_ver, MAXPL, meta, sock_port());
+    g_bh_host = 1; bh_state("Getting listed online...");
+    logf_("beholder: listing %s's server (version %s, UDP %d)", g_name, g_mod_ver, sock_port());
+}
+static void bh_host_end(void) {
+    if (!g_bh_host) return;
+    bh_host_stop(); g_bh_host = 0; g_bh_room[0] = 0; bh_state("%s", "");
+    logf_("beholder: listing removed");
+}
+static void bh_session_end(void) {   /* net_stop */
+    bh_host_end();
+    if (g_bh_joining) { bh_cancel_join(); g_bh_joining = 0; }
+    g_bh_ninc = 0;
+}
+static const char* bh_incoming_key(const struct sockaddr_in* from) {
+    for (int i = 0; i < g_bh_ninc; i++) if (same_addr(&g_bh_inc[i].addr, from) && GetTickCount() - g_bh_inc[i].t < 120000) return g_bh_inc[i].key;
+    return "";
+}
+/* the listings JSON: {"items":[{"id","name","version","players","capacity","meta":{"ingame"},"nat",...}]} */
+static const char* js_ws(const char* p) { while (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t') p++; return p; }
+static const char* js_str(const char* p, char* out, int cap) {   /* p at '"' */
+    int k = 0; p++;
+    while (*p && *p != '"') {
+        char ch = *p++;
+        if (ch == '\\' && *p) { ch = *p++; if (ch == 'u') { for (int i = 0; i < 4 && *p; i++) p++; ch = '?'; } else if (ch == 'n' || ch == 't' || ch == 'r') ch = ' '; }
+        if (out && k < cap - 1) out[k++] = ch;
+    }
+    if (out && cap) out[k] = 0;
+    return *p ? p + 1 : p;
+}
+static const char* js_val(const char* p, char* out, int cap) {   /* any value; strings, numbers and literals copied as text */
+    p = js_ws(p);
+    if (*p == '"') return js_str(p, out, cap);
+    if (out && cap) out[0] = 0;
+    if (*p == '{' || *p == '[') {
+        int d = 0;
+        while (*p) { if (*p == '"') { p = js_str(p, 0, 0); continue; } if (*p == '{' || *p == '[') d++; else if (*p == '}' || *p == ']') d--; p++; if (!d) break; }
+        return p;
+    }
+    int k = 0; while (*p && *p != ',' && *p != '}' && *p != ']' && *p != ' ' && *p != '\n' && *p != '\r') { if (out && k < cap - 1) out[k++] = *p; p++; }
+    if (out && cap) out[k] = 0;
+    return p;
+}
+typedef void (*JsMember)(void* ctx, const char* key, const char* val);
+static const char* js_obj(const char* p, JsMember f, void* ctx) {   /* calls f for each member of the object at p */
+    p = js_ws(p); if (*p != '{') return js_val(p, 0, 0);
+    p++;
+    for (;;) {
+        p = js_ws(p);
+        if (!*p) return p;
+        if (*p == '}') return p + 1;
+        if (*p == ',') { p++; continue; }
+        if (*p != '"') return js_val(p, 0, 0);
+        char k[32]; p = js_str(p, k, sizeof k); p = js_ws(p); if (*p == ':') p++;
+        f(ctx, k, js_ws(p)); p = js_val(p, 0, 0);
+    }
+}
+static void js_room_meta(void* ctx, const char* k, const char* v) {
+    OnlineRoom* r = (OnlineRoom*)ctx; char t[16];
+    if (!strcmp(k, "ingame")) { js_val(v, t, sizeof t); r->ingame = !strcmp(t, "true"); }
+}
+static void js_room(void* ctx, const char* k, const char* v) {
+    OnlineRoom* r = (OnlineRoom*)ctx; char t[16];
+    if (!strcmp(k, "id")) js_val(v, r->id, sizeof r->id);
+    else if (!strcmp(k, "name")) js_val(v, r->name, sizeof r->name);
+    else if (!strcmp(k, "version")) js_val(v, r->ver, sizeof r->ver);
+    else if (!strcmp(k, "nat")) js_val(v, r->nat, sizeof r->nat);
+    else if (!strcmp(k, "players")) { js_val(v, t, sizeof t); r->players = (u8)atoi(t); }
+    else if (!strcmp(k, "capacity")) { js_val(v, t, sizeof t); r->cap = (u8)atoi(t); }
+    else if (!strcmp(k, "meta")) js_obj(v, js_room_meta, r);
+}
+typedef struct { OnlineRoom r[MAXROOMS]; int n; } RoomList;
+static void js_top(void* ctx, const char* k, const char* v) {
+    RoomList* l = (RoomList*)ctx;
+    if (strcmp(k, "items") || *v != '[') return;
+    const char* p = v + 1;
+    for (;;) {
+        p = js_ws(p);
+        if (!*p || *p == ']') return;
+        if (*p == ',') { p++; continue; }
+        if (*p == '{') {
+            OnlineRoom r; memset(&r, 0, sizeof r); p = js_obj(p, js_room, &r);
+            if (r.id[0] && l->n < MAXROOMS) l->r[l->n++] = r;
+        } else p = js_val(p, 0, 0);
+    }
+}
+static void rooms_take(void) {   /* ROOMS_UPDATED: the new list to the JOIN page */
+    int n = bh_rooms_get(0, 0); if (n <= 0) n = 1;
+    char* b = (char*)malloc((size_t)n + 1); if (!b) return;
+    bh_rooms_get(b, n + 1);
+    static RoomList l; memset(&l, 0, sizeof l); js_obj(b, js_top, &l); free(b);
+    AcquireSRWLockExclusive(&g_ui);
+    memcpy(g_rooms_ui, l.r, sizeof l.r); g_nrooms_ui = l.n; g_rooms_have = 1; g_rooms_err[0] = 0;
+    ReleaseSRWLockExclusive(&g_ui);
+    logv_("beholder: %d online servers", l.n);
+}
+static int net_join_room(const char* id, const char* name) {   /* JOIN on an online server */
+    net_stop(1);
+    if (!sock_open(0)) { ov_note("Could not open a network port"); return 0; }
+    bh_ensure();
+    g_net = NET_JOIN; memset(&g_peer, 0, sizeof g_peer); g_peer_ok = 0; g_hello_tick = 0; g_bh_joining = 1;
+    snprintf(g_join_text, sizeof g_join_text, "%s", name);
+    bh_join(BH_GAME, id, g_mod_ver, g_name, sock_port());
+    logf_("session: joining %s's server online (room %s) from UDP %d", name, id, sock_port());
+    return 1;
+}
+/* every frame (game thread): what the library wants sent, its events, the listing kept current, the list refreshed */
+static void bh_frame(void) {
+    DWORD now = GetTickCount();
+    static DWORD refresh_t;
+    if (g_net == NET_OFF && !g_host && now - g_lan_view < 1500 && (!refresh_t || now - refresh_t > 5000)) {
+        refresh_t = now; bh_ensure(); bh_rooms_refresh(BH_GAME);
+    }
+    if (!g_bh_init) return;
+    uint8_t b[1500]; struct sockaddr_in to; int n;
+    while ((n = bh_next_send(b, sizeof b, &to)) > 0) if (g_sock != INVALID_SOCKET) sendto(g_sock, (const char*)b, n, 0, (const struct sockaddr*)&to, sizeof to);
+    if (g_bh_host) {
+        int pl = others() + 1, ig = !g_at_menu;
+        if (pl != g_bh_players || ig != g_bh_ingame) {
+            char meta[96]; bh_meta(meta, sizeof meta); g_bh_players = pl; g_bh_ingame = ig;
+            bh_host_update(pl, meta);
+        }
+    }
+    bh_event ev;
+    while (bh_poll_event(&ev)) {
+        switch (ev.kind) {
+        case BH_EV_HOSTING: {
+            static char last[48];
+            if (strcmp(last, ev.text)) { snprintf(last, sizeof last, "%s", ev.text); logf_("beholder: listed online as room %s (NAT %s)", ev.text, ev.name); }
+            snprintf(g_bh_room, sizeof g_bh_room, "%s", ev.text);
+            if (!strcmp(ev.name, "symmetric")) bh_state("Listed online. Your router is strict (symmetric NAT): players behind the same kind can't reach you yet");
+            else bh_state("Listed online: players find you under JOIN, no port forward needed");
+            break; }
+        case BH_EV_HOST_ERROR: {
+            static char last[160];
+            if (strcmp(last, ev.text)) { snprintf(last, sizeof last, "%s", ev.text); logf_("beholder: listing failed: %s", ev.text); }
+            bh_state("Not listed yet (%s): trying again", ev.text);
+            break; }
+        case BH_EV_PEER_INCOMING: {
+            if (g_bh_ninc == 8) { memmove(g_bh_inc, g_bh_inc + 1, 7 * sizeof *g_bh_inc); g_bh_ninc = 7; }   /* full: the oldest goes */
+            int k = g_bh_ninc++;
+            g_bh_inc[k].addr = ev.addr; snprintf(g_bh_inc[k].key, sizeof g_bh_inc[k].key, "%s", ev.key); g_bh_inc[k].t = now;
+            logf_("beholder: %s is coming from %s:%u (install %s)", ev.name, ip_str(ev.addr.sin_addr.s_addr), ntohs(ev.addr.sin_port), ev.key);
+            break; }
+        case BH_EV_JOIN_READY:
+            if (g_bh_joining && g_net == NET_JOIN) {
+                g_peer = ev.addr; g_bh_joining = 0; g_hello_tick = 0;
+                logf_("beholder: path to %s's server found: %s:%u", g_join_text, ip_str(ev.addr.sin_addr.s_addr), ntohs(ev.addr.sin_port));
+            }
+            break;
+        case BH_EV_JOIN_FAILED:
+            if (g_bh_joining) {
+                logf_("beholder: joining %s failed: %s", g_join_text, ev.text);
+                char who[64]; snprintf(who, sizeof who, "%s", g_join_text);
+                g_bh_joining = 0; net_stop(0);
+                if (!strncmp(ev.text, "INCOMPATIBLE", 12)) ov_note("%s's server runs another version of the co-op mod", who);
+                else if (!strncmp(ev.text, "ROOM_FULL", 9)) ov_note("%s's server is full (4 players)", who);
+                else if (!strncmp(ev.text, "NOT_FOUND", 9)) ov_note("%s's server is gone", who);
+                else ov_note("Could not reach %s's server: %s", who, ev.text);
+            }
+            break;
+        case BH_EV_ROOMS_UPDATED: rooms_take(); break;
+        case BH_EV_ROOMS_FAILED: {
+            static char last[160];
+            if (strcmp(last, ev.text)) { snprintf(last, sizeof last, "%s", ev.text); logf_("beholder: the server list failed: %s", ev.text); }
+            AcquireSRWLockExclusive(&g_ui); snprintf(g_rooms_err, sizeof g_rooms_err, "%s", ev.text); ReleaseSRWLockExclusive(&g_ui);
+            break; }
+        }
+    }
+}
+
 static void net_poll(void) {
     union { StatePkt s; EvtPkt e; char raw[2048]; } u; StatePkt p; int n;
     char buf[2048 + sizeof(WireHdr)];
@@ -902,6 +1153,7 @@ static void net_poll(void) {
     if (g_sock == INVALID_SOCKET) return;
     while ((n = recvfrom(g_sock, buf, sizeof buf, 0, (struct sockaddr*)&from, &fl)) > 0) {
         fl = sizeof from;
+        if (g_bh_init && bh_on_packet((const uint8_t*)buf, n, &from)) continue;   /* Beholder: STUN answers, path probes */
         if (n == sizeof(LanAsk) && ((LanAsk*)buf)->magic == LANASK_MAGIC) { lan_answer((LanAsk*)buf, &from); continue; }
         if (n == sizeof(CtlPkt) && ((CtlPkt*)buf)->magic == CTL_MAGIC) { ctl_rx((CtlPkt*)buf, &from); continue; }
         /* only the session's players: nobody else gets in without being welcomed */
@@ -2881,8 +3133,8 @@ static int coop_input(SwrPad* p) {
    tab (name, connection) wait in g_pend until the next game frame applies them. */
 typedef struct { char name[17]; u8 slot, connected, paused, boss, dead, self, ingame, have_inv; u16 life, life_max, mis, mis_max, pb, pb_max, ae, ae_max; } CoopCard;
 static CoopCard g_cards[4]; static int g_ncards; static char g_status[96]; static int g_hud_hidden;
-static struct { char name[17]; int name_set; int port; char peer[64]; int net_cmd, net_arg; int room_dirty; char chat[101]; int chat_set; } g_pend;
-enum { CMD_NONE, CMD_OPEN, CMD_CLOSE, CMD_CONNECT, CMD_DISCONNECT, CMD_KICK, CMD_BAN, CMD_UNKICK, CMD_UNBAN, CMD_ROLE };
+static struct { char name[17]; int name_set; int port; char peer[64]; int net_cmd, net_arg; int room_dirty; char chat[101]; int chat_set; char room_id[48], room_name[48]; } g_pend;
+enum { CMD_NONE, CMD_OPEN, CMD_CLOSE, CMD_CONNECT, CMD_DISCONNECT, CMD_KICK, CMD_BAN, CMD_UNKICK, CMD_UNBAN, CMD_ROLE, CMD_JOIN_ROOM, CMD_ONLINE };
 /* what the ONLINE tab shows of the session (filled on the game thread) */
 typedef struct { int id; u8 slot, me, host; char name[17], addr[24]; } LobbyRow;
 typedef struct { int net, peer_ok, connected, n, nkicked, nbanned; LobbyRow row[MAXPL]; Blocked kicked[16], banned[32]; } LobbyView;
@@ -3245,6 +3497,19 @@ static void test_cmd(CPU* c, Scratch* s, u64 G, const char* modename) {
     if (!strcmp(cmd, "host")) { g_host = 1; net_host(g_port); }
     else if (!strcmp(cmd, "join")) { g_host = 0; net_join(g_join_text, 0); }
     else if (!strcmp(cmd, "leave")) net_stop(1);
+    else if (!strcmp(cmd, "rooms")) {   /* the online list, refreshed now: logged */
+        bh_ensure(); bh_rooms_refresh(BH_GAME); g_rooms_view = GetTickCount();
+        AcquireSRWLockShared(&g_ui);
+        logf_("test: %d online servers%s%s", g_nrooms_ui, g_rooms_err[0] ? ", error: " : "", g_rooms_err);
+        for (int i = 0; i < g_nrooms_ui; i++) logf_("test: room %d: %s (%s) v%s %u/%u %s nat %s", i, g_rooms_ui[i].name, g_rooms_ui[i].id, g_rooms_ui[i].ver,
+                                                   g_rooms_ui[i].players, g_rooms_ui[i].cap, g_rooms_ui[i].ingame ? "ingame" : "menu", g_rooms_ui[i].nat);
+        ReleaseSRWLockShared(&g_ui);
+    }
+    else if (!strncmp(cmd, "joinroom ", 9)) {   /* joinroom N: JOIN on the Nth online server */
+        int i = atoi(cmd + 9); OnlineRoom r; int ok = 0;
+        AcquireSRWLockShared(&g_ui); if (i >= 0 && i < g_nrooms_ui) { r = g_rooms_ui[i]; ok = 1; } ReleaseSRWLockShared(&g_ui);
+        if (ok) { g_host = 0; net_join_room(r.id, r.name); } else logf_("test: no online server %d", i);
+    }
     else if (!strcmp(cmd, "ents") && g_local_ent) {   /* every entity within 5000 units: name, faction, life, AI */
         float mx = rdf(g_local_ent + E_POS_X), my = rdf(g_local_ent + E_POS_Y);
         for (u64 nd = rd64(G + 0x2638); gptr(nd); nd = rd64(nd + 16)) {
@@ -3361,6 +3626,7 @@ static void ov_frame(const StatePkt* me) {
         AcquireSRWLockExclusive(&g_ui);
         if (g_pend.name_set) { memcpy(nn, g_pend.name, sizeof nn); g_pend.name_set = 0; }
         cmd = g_pend.net_cmd; arg = g_pend.net_arg; port = g_pend.port; memcpy(peer, g_pend.peer, sizeof peer); g_pend.net_cmd = 0;
+        char room_id[48], room_name[48]; memcpy(room_id, g_pend.room_id, sizeof room_id); memcpy(room_name, g_pend.room_name, sizeof room_name);
         ReleaseSRWLockExclusive(&g_ui);
         if (nn[0]) { snprintf(g_name, sizeof g_name, "%s", nn); ini_set("name", g_name); ov_note("You are now %s", g_name); }
         switch (cmd) {
@@ -3375,6 +3641,15 @@ static void ov_frame(const StatePkt* me) {
             if (net_join(g_join_text, 0)) ov_note("Connecting to %s...", g_join_text);
             break;
         case CMD_DISCONNECT: net_stop(1); ov_note("Disconnected"); logf_("session: disconnected"); break;
+        case CMD_JOIN_ROOM:
+            if (!g_at_menu) { ov_note("Join from the main menu: you play on the host's save"); break; }
+            if (net_join_room(room_id, room_name)) ov_note("Connecting to %s's server...", room_name);
+            break;
+        case CMD_ONLINE:
+            g_online = arg; ini_set_int("online", arg);
+            if (g_net == NET_HOST) { if (arg) bh_host_begin(); else bh_host_end(); }
+            ov_note(arg ? "Announce game online ON: your server is listed online while it is open" : "Announce game online OFF: your server is on your network only");
+            break;
         case CMD_KICK: kick_or_ban(arg, 0); break;
         case CMD_BAN: kick_or_ban(arg, 1); break;
         case CMD_UNKICK: unblock(0, arg); break;
@@ -3402,7 +3677,7 @@ static void ov_frame(const StatePkt* me) {
         else snprintf(st, sizeof st, "Server open on UDP %d - waiting for players", g_port);
     } else if (g_net == NET_JOIN) {
         if (g_peer_ok) snprintf(st, sizeof st, "In %s's server - %d of 4 players", g_mem[0].name[0] ? g_mem[0].name : g_join_text, others() + 1);
-        else snprintf(st, sizeof st, "Connecting to %s...", g_join_text);
+        else snprintf(st, sizeof st, g_bh_joining ? "Reaching %s's server..." : "Connecting to %s...", g_join_text);
     } else snprintf(st, sizeof st, "%s", g_host ? "Server closed" : "Not connected");
     AcquireSRWLockExclusive(&g_ui);
     g_lobby.net = g_net; g_lobby.peer_ok = g_peer_ok; g_lobby.connected = g_net != NET_OFF && g_peer_ok;
@@ -3482,8 +3757,24 @@ static void coop_tab(const SwrUi* ui) {
     if (!pg || ui->page("conn", "Connection", dot)) {
         if (!pg) ui->section("CONNECTION");
         int changed, role;
+        /* not switchable while a server is open or joined (greyed out where the runtime can: SwrUi.disabled, API 7) */
+#if SWR_PLUGIN_API_VERSION >= 7
+        int lock = L.net != NET_OFF && SWR_HAS(ui, SwrUi, disabled);
+#else
+        int lock = 0;
+#endif
+#if SWR_PLUGIN_API_VERSION >= 7
+        if (lock) ui->disabled(1);
+#endif
         if (pg) { int seg = g_host ? 0 : 1; changed = ui->segmented("##coop_role", "Mode", &seg, (const char* const[]){ "HOST", "JOIN" }, 2); role = seg == 0; }
         else { role = g_host ? 1 : 0; changed = ui->row_choice("##coop_role", "I want to", &role, (const char* const[]){ "Join a server", "Host a server" }, 2, 0); }
+#if SWR_PLUGIN_API_VERSION >= 7
+        if (lock) ui->disabled(0);
+#endif
+        if (changed && L.net != NET_OFF) {   /* not while a server is open or joined: close or disconnect first (older runtimes) */
+            A->notice(L.net == NET_HOST ? "Close the server first to switch to JOIN" : "Disconnect first to switch to HOST", 3.f);
+            changed = 0;
+        }
         if (changed) {
             g_host = role; ini_set_int("host", role);
             AcquireSRWLockExclusive(&g_ui); g_pend.net_cmd = CMD_ROLE; g_pend.net_arg = role; if (role) g_pend.room_dirty = 1; ReleaseSRWLockExclusive(&g_ui);
@@ -3491,9 +3782,15 @@ static void coop_tab(const SwrUi* ui) {
         if (pg) ui->row_status("Status", status[0] ? status : "Not connected", dot);
         else ui->row_text(L.connected ? "Status (connected)" : "Status", status[0] ? status : "Not connected");
         if (g_host) {
+            int onl = g_online;
+            if (ui->row_bool("##coop_online", "Announce game online", &onl, 0)) pend_cmd(CMD_ONLINE, onl);
             if (L.net == NET_HOST) {
+                char bs[128]; AcquireSRWLockShared(&g_ui); snprintf(bs, sizeof bs, "%s", g_bh_state_ui); ReleaseSRWLockShared(&g_ui);
+                if (g_online && bs[0]) ui->help_text(bs);
                 if (ui->row_button("##coop_close", "Server", "CLOSE SERVER", 1)) pend_cmd(CMD_CLOSE, 0);
-                ui->help_text("Players join with your public address and this port. Closing the server sends everyone back to playing alone.");
+                ui->help_text(g_online ? "Players on your network and online see your server under JOIN. Closing the server sends everyone back to playing alone."
+                                       : "Players on your network see your server under JOIN; others join with your public address and this port. "
+                                         "Closing the server sends everyone back to playing alone.");
             } else {
                 ui->row_input("##coop_port", "Server port (UDP)", ed_port, sizeof ed_port, SWR_INPUT_NUMBER);
                 if (ui->row_button("##coop_open", "Server", "OPEN SERVER", 1)) {
@@ -3501,8 +3798,10 @@ static void coop_tab(const SwrUi* ui) {
                     if (port < 1 || port > 65535 || strspn(ed_port, "0123456789") != strlen(ed_port)) A->notice("The port is a number from 1 to 65535", 3.f);
                     else { AcquireSRWLockExclusive(&g_ui); g_pend.port = port; g_pend.net_cmd = CMD_OPEN; ReleaseSRWLockExclusive(&g_ui); }
                 }
-                ui->help_text("Make this UDP port reachable from the internet (a port forward on your router, or a tunnel such as "
-                              "PortHole), then open the server. Nothing goes online until you do.");
+                ui->help_text(g_online ? "Your server is found on your network, and announced online: anyone can see it under JOIN and join "
+                                         "with no port forward. Nothing goes online until you open the server."
+                                       : "Your server is found on your network. Turn on Announce game online to let anyone find it, with no "
+                                         "port forward.");
             }
             ui->section("LOBBY");
             if (L.net != NET_HOST) { char me[48]; snprintf(me, sizeof me, "%s (you, host)", g_name); ui->row_text(me, "Server closed"); }
@@ -3533,38 +3832,67 @@ static void coop_tab(const SwrUi* ui) {
                 if (!L.connected) ui->help_text("The players show here once you are in.");
                 ui->help_text("Mute: their chat messages are hidden from you.");
             } else {
+                if (!g_at_menu) ui->warn_text("Go back to the main menu to join: everyone plays on the host's save.");
+                /* one list of servers: those on this network first (LAN discovery, lan_frame), then those announced online
+                   (Beholder, bh_frame); an online room that is also on this network (same room id) shows once, as LAN */
+                LanServer ls[MAXLAN]; int nl; char nets[64];
+                static OnlineRoom rs[MAXROOMS]; int nr, have; char err[96];
+                g_lan_view = g_rooms_view = GetTickCount();
+                AcquireSRWLockShared(&g_ui);
+                nl = g_nlan_ui; memcpy(ls, g_lan_ui, sizeof ls); memcpy(nets, g_lan_nets, sizeof nets);
+                nr = g_nrooms_ui; have = g_rooms_have; memcpy(rs, g_rooms_ui, sizeof rs); snprintf(err, sizeof err, "%s", g_rooms_err);
+                ReleaseSRWLockShared(&g_ui);
+                ui->section("SERVERS");
+                int shown = 0;
+                for (int i = 0; i < nl; i++, shown++) {
+                    char id[32], lab[48], det[96], ip[20]; struct in_addr ia; ia.s_addr = ls[i].ip;
+                    inet_ntop(AF_INET, &ia, ip, sizeof ip);
+                    snprintf(id, sizeof id, "##coop_lan%08x", ls[i].server);
+                    snprintf(lab, sizeof lab, "%s's server", ls[i].name);
+                    snprintf(det, sizeof det, "On your network  -  %u/%u players, %s", ls[i].players, ls[i].maxp, ls[i].ingame ? "in a game" : "at the menu");
+                    int hit;
+                    if (pg) hit = ui->row_buttons(id, lab, (const char* const[]){ "JOIN" }, 1, det) == 0;
+                    else { char l2[160]; snprintf(l2, sizeof l2, "%s (%s)", lab, det); hit = ui->row_button(id, l2, "JOIN", 1); }
+                    if (hit) {
+                        if (ls[i].players >= ls[i].maxp) A->notice("That server is full", 3.f);
+                        else { snprintf(ed_peer, sizeof ed_peer, "%s:%u", ip, ls[i].port);
+                               AcquireSRWLockExclusive(&g_ui); snprintf(g_pend.peer, sizeof g_pend.peer, "%s", ed_peer); g_pend.net_cmd = CMD_CONNECT; ReleaseSRWLockExclusive(&g_ui); }
+                    }
+                }
+                for (int i = 0; i < nr; i++) {
+                    int dup = 0; for (int j = 0; j < nl; j++) dup |= ls[j].room[0] && !strcmp(ls[j].room, rs[i].id);
+                    if (dup) continue;
+                    shown++;
+                    char id[64], lab[64], det[96]; int same = !strcmp(rs[i].ver, g_mod_ver);
+                    snprintf(id, sizeof id, "##coop_room%s", rs[i].id);
+                    snprintf(lab, sizeof lab, "%s's server", rs[i].name);
+                    if (same) snprintf(det, sizeof det, "Online  -  %u/%u players, %s", rs[i].players, rs[i].cap ? rs[i].cap : 4, rs[i].ingame ? "in a game" : "at the menu");
+                    else snprintf(det, sizeof det, "Online  -  version %s (you have %s)", rs[i].ver, g_mod_ver);
+                    int hit;
+                    if (pg) hit = ui->row_buttons(id, lab, (const char* const[]){ "JOIN" }, 1, det) == 0;
+                    else { char l2[160]; snprintf(l2, sizeof l2, "%s (%s)", lab, det); hit = ui->row_button(id, l2, "JOIN", 1); }
+                    if (hit) {
+                        if (!same) A->notice("That server runs another version of the co-op mod", 3.f);
+                        else if (rs[i].cap && rs[i].players >= rs[i].cap) A->notice("That server is full", 3.f);
+                        else { AcquireSRWLockExclusive(&g_ui); snprintf(g_pend.room_id, sizeof g_pend.room_id, "%s", rs[i].id);
+                               snprintf(g_pend.room_name, sizeof g_pend.room_name, "%s", rs[i].name); g_pend.net_cmd = CMD_JOIN_ROOM; ReleaseSRWLockExclusive(&g_ui); }
+                    }
+                }
+                {   char t[160];
+                    if (!shown) snprintf(t, sizeof t, "Looking for servers on your network%s%s%s and online...", nets[0] ? " (" : "", nets, nets[0] ? ")" : "");
+                    else snprintf(t, sizeof t, "JOIN connects: no port forward needed.");
+                    ui->help_text(t);
+                    if (err[0]) { snprintf(t, sizeof t, "The online list is not reachable right now (%s): servers on your network still show.", err); ui->help_text(t); }
+                    else if (have && !nr && nl) ui->help_text("No other servers online right now.");
+                }
+                ui->section("JOIN BY ADDRESS");
                 ui->row_input("##coop_peer", "Server (address:port)", ed_peer, sizeof ed_peer, SWR_INPUT_HOSTPORT);
                 if (ui->row_button("##coop_connect", "Server", "CONNECT", 1)) {
                     const char* colon = strrchr(ed_peer, ':');
                     if (!colon || colon == ed_peer || atoi(colon + 1) < 1 || atoi(colon + 1) > 65535) A->notice("Enter the server as address:port", 3.f);
                     else { AcquireSRWLockExclusive(&g_ui); snprintf(g_pend.peer, sizeof g_pend.peer, "%s", ed_peer); g_pend.net_cmd = CMD_CONNECT; ReleaseSRWLockExclusive(&g_ui); }
                 }
-                {   /* the servers on this network (LAN discovery, lan_frame): JOIN fills the address and connects */
-                    LanServer ls[MAXLAN]; int nl; char nets[64];
-                    g_lan_view = GetTickCount();
-                    AcquireSRWLockShared(&g_ui); nl = g_nlan_ui; memcpy(ls, g_lan_ui, sizeof ls); memcpy(nets, g_lan_nets, sizeof nets); ReleaseSRWLockShared(&g_ui);
-                    for (int i = 0; i < nl; i++) {
-                        char id[32], lab[48], det[80], ip[20]; struct in_addr ia; ia.s_addr = ls[i].ip;
-                        inet_ntop(AF_INET, &ia, ip, sizeof ip);
-                        snprintf(id, sizeof id, "##coop_lan%08x", ls[i].server);
-                        snprintf(lab, sizeof lab, "%s's server", ls[i].name);
-                        snprintf(det, sizeof det, "%s:%u  -  %u/%u players, %s", ip, ls[i].port, ls[i].players, ls[i].maxp, ls[i].ingame ? "in a game" : "at the menu");
-                        int hit;
-                        if (pg) hit = ui->row_buttons(id, lab, (const char* const[]){ "JOIN" }, 1, det) == 0;
-                        else { char l2[128]; snprintf(l2, sizeof l2, "%s (%s)", lab, det); hit = ui->row_button(id, l2, "JOIN", 1); }
-                        if (hit) {
-                            if (ls[i].players >= ls[i].maxp) A->notice("That server is full", 3.f);
-                            else { snprintf(ed_peer, sizeof ed_peer, "%s:%u", ip, ls[i].port);
-                                   AcquireSRWLockExclusive(&g_ui); snprintf(g_pend.peer, sizeof g_pend.peer, "%s", ed_peer); g_pend.net_cmd = CMD_CONNECT; ReleaseSRWLockExclusive(&g_ui); }
-                        }
-                    }
-                    char t[128];
-                    if (nl) snprintf(t, sizeof t, "On your network (%s): JOIN connects to it.", nets);
-                    else snprintf(t, sizeof t, nets[0] ? "Looking for servers on your network (%s)..." : "Looking for servers on your network...", nets);
-                    ui->help_text(t);
-                }
-                if (!g_at_menu) ui->warn_text("Go back to the main menu to join: everyone plays on the host's save.");
-                ui->help_text("The host gives you their public address and port. You need no port forward to join. You play on "
+                ui->help_text("For a server that is not in the list: the host gives you their public address and port. You play on "
                               "the host's save: your own saves are put aside while you are in, and come back when you leave.");
             }
         }
@@ -3778,6 +4106,7 @@ static void coop_impl_unload(void) {
     logf_("module unloading");
     if (g_chat_open) chat_close();
     session_save();
+    if (g_bh_init) { bh_shutdown(); g_bh_init = 0; g_bh_host = 0; g_bh_joining = 0; }   /* joins its thread (a few seconds at worst) */
     if (g_sock != INVALID_SOCKET) closesocket(g_sock);
     g_sock = INVALID_SOCKET;
     if (g_log) fclose(g_log);
@@ -4001,6 +4330,7 @@ void coop_frame_impl(CPU* c) {
     net_send((const char*)&p, sizeof p);
     g_my_ingame = p.ingame;
     net_poll();
+    bh_frame();
     lan_frame();
     ov_frame(&p);
     sv_host_frame(c, &s, G, p.ingame);
@@ -4136,6 +4466,7 @@ PLAT_EXPORT const CoopImpl* coop_impl_get(const SwrPluginApi* api) {
     read_ini();
     bans_load();
     mutes_load();
+    mod_version_load();
     session_load();   /* a module reload in the same run keeps the session; a new run starts offline */
     return &g_impl;
 }

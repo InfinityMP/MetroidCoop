@@ -14,13 +14,17 @@ its plugin API.
 - Doors, enemies and boss fights are shared. Friendly fire is optional.
 - Teleport to a player: on the map, press A on their marker (once a minute).
 - Room rules set by the host: friendly fire, what happens on death (each on their own, shared death, hardcore),
-  teleport on or off.
+  teleport on or off, stronger enemies per player.
+- Find a game: JOIN lists the servers on your network first, then the ones announced online. A host turns on
+  **Announce game online** to be listed for everyone, with no port forward. You can still join by address and port.
 - Cutscenes: a scene another player already watched is skipped. Players arriving during someone's cutscene wait at
   the door until it ends.
 
 ## Requirements
 - Metroid Dread v2.1.0 running on the recompilation build with the plugin API, on Windows or Linux (Steam Deck
-  included). One zip serves both: each system loads only its own files.
+  included). Until the plugin API is in the official build, use
+  [this build](https://github.com/anarqz/Metroid-Dread-Recomp/releases/latest) (0.6.1.2 or newer). One zip serves both
+  systems: each loads only its own files.
 
 ## Install
 1. Download `MetroidCoop-<version>.zip` from [Releases](../../releases).
@@ -46,19 +50,22 @@ The `mod/` folder holds the source:
   while the game runs.
 - `plat.h`: the few system calls the mod makes, for Windows and Linux.
 
-Both builds use the recompilation's `runtime` folder as an include path.
+Both builds use the recompilation's `runtime` folder as an include path, and link the online room client
+[beholder-client](https://github.com/InfinityMP/beholder) (its `beholder.h` and static library, here in `<beholder>`).
 
 Windows, with the clang that ships with the recompilation:
 
 ```
-clang -shared -O2 -I <recompiler>/runtime -I mod mod/dread_coop.c -o dread_coop_impl.dll -lws2_32
+clang -shared -O2 -I <recompiler>/runtime -I <beholder> -I mod mod/dread_coop.c -o dread_coop_impl.dll <beholder>/libbeholder_client.a
+      <recompiler>/clang/x86_64-w64-mingw32/lib/libunwind.a -lws2_32 -lbcrypt -lntdll -luserenv -ladvapi32
 clang -shared -O2 -I <recompiler>/runtime -I mod mod/coop_plugin.c -o coop.dll
 ```
 
 Linux, with gcc. Build on a system whose glibc is no newer than the players' (Ubuntu 24.04 works for the Steam Deck):
 
 ```
-gcc -shared -fPIC -O2 -fvisibility=hidden -pthread -I <recompiler>/runtime -I mod mod/dread_coop.c -o dread_coop_impl.so -lm
+gcc -shared -fPIC -O2 -fvisibility=hidden -pthread -I <recompiler>/runtime -I <beholder> -I mod mod/dread_coop.c -o dread_coop_impl.so
+    <beholder>/libbeholder_client.a -Wl,--exclude-libs,ALL -lpthread -ldl -lm
 gcc -shared -fPIC -O2 -fvisibility=hidden -pthread -I <recompiler>/runtime -I mod mod/coop_plugin.c -o coop.so -ldl
 ```
 

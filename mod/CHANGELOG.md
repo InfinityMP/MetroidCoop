@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.0-rc.4
+- Online servers: a host can turn on **Announce game online** (ONLINE > Connection, Host; off by default). Once the
+  server is open it is listed for everyone, and players join it with no port forward. With it off, the server is
+  found on your network only (or joined by address and port).
+- JOIN shows one list of servers: the ones on your network first, then the ones announced online. A server that is
+  both shows once. Servers running another version of the mod are greyed out. Joining by address and port moved
+  below the list.
+- HOST / JOIN can't be switched while a server is open or you are connected: close the server or disconnect first.
+- Bans hold for players who join online, even when their address changes.
+- Needs the recompilation build 0.6.1.2 or newer (on Linux, 0.6.1.1 can't set up the mod).
+
 ## 0.2.0-rc.3
 - New room rule, "Stronger enemies per player" (off by default): enemies get 25% more energy and deal 25% more
   damage per player in the session. 2 players: x1.5, 3: x1.75, 4: x2 (an enemy that takes 3 shots takes 6, and

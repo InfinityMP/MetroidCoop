@@ -1,13 +1,13 @@
 {
   "title": "Online Co-op",
-  "version": "0.2.0-rc.3",
+  "version": "0.2.0-rc.4",
   "description": "Play Metroid Dread together online, up to 4 players.",
   "author": "Alexandre",
   "license": "GPL-3.0-or-later",
   "repo": "InfinityMP/MetroidCoop",
   "asset": "MetroidCoop-{version}.zip",
   "changelog": "mod/CHANGELOG.md",
-  "keep": ["settings.ini", "*.log", "seen_this_run.txt"],
+  "keep": ["settings.ini", "*.log", "seen_this_run.txt", "beholder.key"],
   "logs": ["metroidcoop*.log"],
   "options": [
     {"key": "update_channel", "type": "choice", "label": "Updates", "choices": ["Alpha", "Stable"], "default": "Alpha", "help": "Alpha: release candidates (-rc) count as updates too. Stable: only final releases. Until v1.0.0 every release is a release candidate."},
