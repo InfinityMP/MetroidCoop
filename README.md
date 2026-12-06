@@ -70,6 +70,7 @@ gcc -shared -fPIC -O2 -fvisibility=hidden -pthread -I <recompiler>/runtime -I mo
 ```
 
 ## License
-GPL-3.0-or-later. See [LICENSE](LICENSE).
+GPL-3.0-or-later. See [LICENSE](LICENSE). The online room client, [beholder-client](https://github.com/InfinityMP/beholder),
+is MIT-licensed; the release zip carries its licence and third-party notices.
 
 Made by Alexandre.

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.0-rc.5
+- Online servers now join through a relay when a direct connection can't be made (strict routers on both sides):
+  no port forward needed. Joins still go direct whenever they can.
+- The online room client is now under the MIT licence; its notices ship in the zip (beholder-LICENSE.txt,
+  beholder-THIRD_PARTY_NOTICES.txt).
+
 ## 0.2.0-rc.4
 - Online servers: a host can turn on **Announce game online** (ONLINE > Connection, Host; off by default). Once the
   server is open it is listed for everyone, and players join it with no port forward. With it off, the server is

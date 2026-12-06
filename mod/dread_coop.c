@@ -1117,12 +1117,12 @@ static void bh_frame(void) {
             if (g_bh_ninc == 8) { memmove(g_bh_inc, g_bh_inc + 1, 7 * sizeof *g_bh_inc); g_bh_ninc = 7; }   /* full: the oldest goes */
             int k = g_bh_ninc++;
             g_bh_inc[k].addr = ev.addr; snprintf(g_bh_inc[k].key, sizeof g_bh_inc[k].key, "%s", ev.key); g_bh_inc[k].t = now;
-            logf_("beholder: %s is coming from %s:%u (install %s)", ev.name, ip_str(ev.addr.sin_addr.s_addr), ntohs(ev.addr.sin_port), ev.key);
+            logf_("beholder: %s is coming from %s:%u, %s (install %s)", ev.name, ip_str(ev.addr.sin_addr.s_addr), ntohs(ev.addr.sin_port), ev.text[0] ? ev.text : "direct", ev.key);
             break; }
         case BH_EV_JOIN_READY:
             if (g_bh_joining && g_net == NET_JOIN) {
                 g_peer = ev.addr; g_bh_joining = 0; g_hello_tick = 0;
-                logf_("beholder: path to %s's server found: %s:%u", g_join_text, ip_str(ev.addr.sin_addr.s_addr), ntohs(ev.addr.sin_port));
+                logf_("beholder: path to %s's server found: %s:%u, %s", g_join_text, ip_str(ev.addr.sin_addr.s_addr), ntohs(ev.addr.sin_port), ev.text[0] ? ev.text : "direct");
             }
             break;
         case BH_EV_JOIN_FAILED:
@@ -3100,7 +3100,10 @@ static void puppet_place(CPU* c, Scratch* s) {
 
 /* each controller poll (main thread): a game whose window is not in front sees no input (the runtime reads the pads
    and the keyboard for every running game, and two games on one PC would both move) */
+static volatile LONG g_force_aim = -1;   /* test command "aim <deg>": hold L (free aim) with the left stick at that angle, every game; -1 off */
 static int coop_input(SwrPad* p) {
+    { LONG d = g_force_aim;
+      if (d >= 0) { float r = (float)d * 3.14159265f / 180.f; p->buttons = 1ull << SWR_BTN_L; p->lx = (int32_t)(32000.f * cosf(r)); p->ly = (int32_t)(32000.f * sinf(r)); p->rx = p->ry = 0; return 0; } }
     /* the runtime knows on every system (API 6); with older ones Windows asks itself and Linux lets it through */
 #if SWR_PLUGIN_API_VERSION >= 6
     if (!(SWR_HAS(A, SwrPluginApi, window_focused) ? A->window_focused() : plat_window_focused())) return 1;
@@ -3550,6 +3553,7 @@ static void test_cmd(CPU* c, Scratch* s, u64 G, const char* modename) {
             }
         }
     }
+    else if (!strncmp(cmd, "aim ", 4)) { int d = strcmp(cmd + 4, "off") ? atoi(cmd + 4) : -1; InterlockedExchange(&g_force_aim, d); logf_("test: aim %d", d); }
     else if (!strcmp(cmd, "debug on")) { g_debug = 1; logf_("test: debug logging on"); }
     else if (!strcmp(cmd, "debug off")) { logf_("test: debug logging off"); g_debug = 0; }
     else if (!strcmp(cmd, "play")) InterlockedExchange(&g_sy_open, 1);
