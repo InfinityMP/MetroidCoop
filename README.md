@@ -5,11 +5,45 @@
 <p align="center">
   <a href="https://discord.gg/d6fARnrnvF"><img src="https://img.shields.io/badge/Discord-Join%20the%20community-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Join the Discord"></a>
 </p>
+<p align="center">
+  <a href="https://github.com/InfinityMP/MetroidCoop/releases"><img src="https://img.shields.io/github/v/release/InfinityMP/MetroidCoop?include_prereleases&label=MetroidCoop" alt="Latest MetroidCoop release"></a>
+  <a href="https://github.com/anarqz/Metroid-Dread-Recomp/releases/latest"><img src="https://img.shields.io/github/v/release/anarqz/Metroid-Dread-Recomp?label=recomp%20(plugin%20API)" alt="Latest recomp build with the plugin API"></a>
+</p>
 <p align="center"><b>💬 Find co-op partners, get help and hear about new releases first. <a href="https://discord.gg/d6fARnrnvF">Join us on Discord</a>.</b></p>
 
 Play Metroid Dread together online, up to 4 players. A mod for the Metroid Dread (v2.1.0) PC recompilation, using
 its plugin API.
 
+## Status
+Release candidate: playable with friends today, not finished.
+**Progress to 1.0.0: 61%** (`11 / 18` on the checklist below: ready = 1, works with caveats = ½, in progress = 0).
+
+| | Ready (8) |
+|---|---|
+| ✅ | The other players as Samus, animated: beams, missiles, free aim, laser sight, Morph Ball |
+| ✅ | Doors shared |
+| ✅ | Enemies and bosses shared; stronger enemies per player (room rule) |
+| ✅ | Friendly fire; on death: each on their own or shared death |
+| ✅ | Colours, names, chat; the host can kick, ban and mute |
+| ✅ | Joining plays on the host's save; your own saves are set aside and come back when you leave |
+| ✅ | Servers on your network listed under JOIN |
+| ✅ | Install, updates and bug reports from the game's MODS tab |
+
+| | Works, with caveats (6) |
+|---|---|
+| ⚠️ | Online servers (**Announce game online**) and the relay for strict routers: tested on one PC, not yet between two homes |
+| ⚠️ | Shared items: granted only if the other player's game has that room loaded; players exploring apart can end up with different items |
+| ⚠️ | Teleport to a player: only within the same area |
+| ⚠️ | Cutscenes: skipped for whoever arrives later, who waits at the door; not watched together yet |
+| ⚠️ | Hardcore: plays as shared death until the run restart is built |
+| ⚠️ | Linux and Steam Deck: the release ships the Linux build, but it hasn't been played in game on Linux yet |
+
+| | In progress (4) |
+|---|---|
+| 🚧 | E.M.M.I.: one per zone follows its chaser; grabs seen by the others and a kill counting for everyone are not built |
+| 🚧 | Bombs and Power Bombs are not shown on the other players' screens |
+| 🚧 | A full co-op playthrough, start to credits, with 2 and 4 players |
+| 🚧 | Plugin support in the official recomp ([PR #118](https://github.com/yozander2009-stack/Metroid-Dread-Recomp/pull/118)); until then, the fork below |
 ## Features
 - Each player has a colour: red, blue, yellow or green. You see the other players as Samus, animated as they play:
   beams, missiles, free aim, laser sight and Morph Ball.
@@ -32,15 +66,16 @@ its plugin API.
   plugin API (the MODS tab disappears). If that happened, download 0.6.1.3 again.
 
 ## Install
-1. Download `MetroidCoop-<version>.zip` from [Releases](../../releases).
-2. Extract it into `<game>_data/mods/coop/`.
-3. Start the game and enable the mod in the MODS tab. The game code is rebuilt once with the mod's hook points.
+1. Download `MetroidCoop-<version>.zip` from [Releases](https://github.com/InfinityMP/MetroidCoop/releases) (the newest
+   is at the top; every release so far is a release candidate).
+2. In game, open the MODS tab and use **Add a .zip** (or extract the zip into `<game>_data/mods/coop/`).
+3. Enable **Online Co-op**. The game code is rebuilt once with the mod's hook points (a few minutes).
 
 Later updates install from the MODS tab. Under Options, **Updates** picks the channel: Alpha (release candidates
 included) or Stable (final releases only).
 
 ## Play
-Press F1 in game and open the **ONLINE** tab: set your name and player slot, then host or join a room. The host sets
+Press F1 in game and open the **ONLINE** tab: set your name and colour, then host or join a room. The host sets
 the room rules there.
 
 ## Report a bug
