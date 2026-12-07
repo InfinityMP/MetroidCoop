@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.0-rc.6
+- Needs the recompilation build 0.6.1.3 or newer. Older builds told RecompLauncher to update from the official
+  project, which replaces the build with one that has no plugin API (no MODS tab, no co-op). No changes to the mod
+  itself.
+
 ## 0.2.0-rc.5
 - Online servers now join through a relay when a direct connection can't be made (strict routers on both sides):
   no port forward needed. Joins still go direct whenever they can.

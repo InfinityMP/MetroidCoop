@@ -23,8 +23,11 @@ its plugin API.
 ## Requirements
 - Metroid Dread v2.1.0 running on the recompilation build with the plugin API, on Windows or Linux (Steam Deck
   included). Until the plugin API is in the official build, use
-  [this build](https://github.com/anarqz/Metroid-Dread-Recomp/releases/latest) (0.6.1.2 or newer). One zip serves both
+  [this build](https://github.com/anarqz/Metroid-Dread-Recomp/releases/latest) (0.6.1.3 or newer). One zip serves both
   systems: each loads only its own files.
+- RecompLauncher users: start `Metroid Dread.exe` directly or turn off the launcher's updates for the game.
+  Builds before 0.6.1.3 told RecompLauncher to update from the official project, which swaps in a build without the
+  plugin API (the MODS tab disappears). If that happened, download 0.6.1.3 again.
 
 ## Install
 1. Download `MetroidCoop-<version>.zip` from [Releases](../../releases).
