@@ -1,7 +1,5 @@
 # Metroid Dread Online Co-op
 
-<p align="center"><img src="docs/coop-4-players.png" alt="Four players in one room, each Samus aiming a laser sight in their own colour"></p>
-
 <p align="center">
   <a href="https://discord.gg/d6fARnrnvF"><img src="https://img.shields.io/badge/Discord-Join%20the%20community-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Join the Discord"></a>
 </p>
